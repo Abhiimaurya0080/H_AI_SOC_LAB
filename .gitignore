@@ -1,0 +1,65 @@
+# ---------------------------------------------------------------------------
+# Secrets - never commit credentials
+# ---------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.secret
+*.secrets
+*.key
+*.pem
+*.pfx
+*.p12
+id_rsa*
+
+# ---------------------------------------------------------------------------
+# Wazuh raw captures (real endpoint telemetry, append-only evidence)
+# ---------------------------------------------------------------------------
+data/raw/wazuh/
+
+# ---------------------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+data/raw/wazuh/
+output/
+logs/
+*.log
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+data/raw/wazuh/
+output/
+logs/
+*.log
+
+# Private lab data and generated evidence
+submission/
+.env
+output/
+logs/
+data/raw/wazuh/
+
+# Generated and potentially sensitive telemetry
+data/raw/
+data/normalized/

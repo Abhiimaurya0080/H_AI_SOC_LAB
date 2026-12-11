@@ -1,0 +1,12 @@
+# Development dependencies.
+#
+#   python -m pip install -r requirements-dev.txt
+#   python -m pytest tests -q
+#
+# The Wazuh suite is fully mocked: it never needs a Wazuh deployment, Docker,
+# or network access. `requests` is stubbed at the session level.
+
+-r requirements.txt
+
+# Test runner.
+pytest>=8,<10

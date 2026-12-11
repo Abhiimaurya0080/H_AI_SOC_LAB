@@ -1,0 +1,383 @@
+"""Assemble the final evidence-first SOC report from pipeline outputs.
+
+Facts flow from the engineering layers (evidence, detection, correlation,
+IOC, ATT&CK, confidence, severity).  The AI contribution is confined to the
+``ai_explanation`` block; the report itself never relies on model text.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+NOT_AVAILABLE = "Not available in telemetry"
+
+EVENT_INTERPRETATION: dict[str, str] = {
+    "failed_authentication_burst": "failures consistent with possible brute force",
+    "failed_authentication": "authentication failure",
+    "successful_login": "successful authentication",
+    "encoded_powershell": "encoded PowerShell execution",
+    "credential_dump_reference": "credential-dumping tool reference",
+    "process_execution": "process execution",
+    "outbound_beacon": "periodic outbound connection",
+    "large_outbound_transfer": "large outbound data transfer",
+}
+
+
+@dataclass
+class ReportBundle:
+    """One container holding every structured pipeline output."""
+
+    incident: dict[str, Any] = field(default_factory=dict)
+    evidence: list[dict[str, Any]] = field(default_factory=list)
+    detections: list[dict[str, Any]] = field(default_factory=list)
+    correlations: list[dict[str, Any]] = field(default_factory=list)
+    iocs: list[dict[str, Any]] = field(default_factory=list)
+    attack_techniques: list[dict[str, Any]] = field(default_factory=list)
+    not_confidently_mapped: list[dict[str, Any]] = field(default_factory=list)
+    confidence: list[dict[str, Any]] = field(default_factory=list)
+    severity: dict[str, Any] = field(default_factory=dict)
+    ai_explanation: dict[str, Any] = field(default_factory=dict)
+    analyst_review: dict[str, Any] = field(default_factory=dict)
+    unknowns: list[str] = field(default_factory=list)
+    raw_input_path: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "incident": dict(self.incident),
+            "evidence": list(self.evidence),
+            "detections": list(self.detections),
+            "correlations": list(self.correlations),
+            "iocs": list(self.iocs),
+            "attack_techniques": list(self.attack_techniques),
+            "not_confidently_mapped": list(self.not_confidently_mapped),
+            "confidence": list(self.confidence),
+            "severity": dict(self.severity),
+            "ai_explanation": dict(self.ai_explanation),
+            "analyst_review": dict(self.analyst_review),
+            "unknowns": list(self.unknowns),
+        }
+
+
+def default_analyst_review() -> dict[str, Any]:
+    return {
+        "analyst_required": True,
+        "review_status": "PENDING",
+        "analyst_notes": "",
+        "final_disposition": "",
+        "instructions": (
+            "A human analyst must review this report before any incident is confirmed or "
+            "containment actions are executed. The pipeline never marks incidents CONFIRMED "
+            "automatically."
+        ),
+    }
+
+
+def default_incident(incident: dict[str, Any]) -> dict[str, Any]:
+    out = dict(incident)
+    out.setdefault("status", "DETECTED")
+    out.setdefault("title", "Security incident under investigation")
+    out.setdefault("reported_at", datetime.now().isoformat(timespec="seconds"))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# deterministic section builders
+# ---------------------------------------------------------------------------
+def _affected_assets(bundle: ReportBundle) -> dict[str, Any]:
+    ips: set[str] = set()
+    users: set[str] = set()
+    hosts: set[str] = set()
+    domains: set[str] = set()
+    for row in bundle.evidence:
+        for key in ("source_ip", "destination_ip"):
+            val = row.get(key)
+            if val and val != NOT_AVAILABLE:
+                ips.add(val)
+        val = row.get("hostname")
+        if val and val != NOT_AVAILABLE:
+            hosts.add(val)
+        val = row.get("username")
+        if val and val != NOT_AVAILABLE:
+            users.add(val)
+        dom = (row.get("metadata") or {}).get("destination_domain")
+        if dom:
+            domains.add(str(dom))
+    return {
+        "IPs": sorted(ips),
+        "hosts": sorted(hosts),
+        "users": sorted(users),
+        "domains": sorted(domains),
+        "_note": "assets derived from evidence only",
+    }
+
+
+def bucket_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return rows
+
+
+def _timeline(bundle: ReportBundle, detections_by_evidence: dict[str, list[str]]) -> list[dict[str, Any]]:
+    events = []
+    for row in bundle.evidence:
+        eid = row.get("evidence_id", "")
+        events.append({
+            "timestamp": row.get("timestamp") or NOT_AVAILABLE,
+            "event": (row.get("metadata") or {}).get("narrative_fragment")
+                     or f"{row.get('event_type')} detected",
+            "evidence_id": eid,
+            "log_source": row.get("log_source") or NOT_AVAILABLE,
+            "interpretation": EVENT_INTERPRETATION.get(row.get("event_type", ""), "observed event"),
+            "confidence": row.get("confidence") or NOT_AVAILABLE,
+            "related_detections": detections_by_evidence.get(eid, []),
+        })
+    def sort_key(e):
+        return (e["timestamp"] == NOT_AVAILABLE, e["timestamp"], e["evidence_id"])
+    return sorted(events, key=sort_key)
+
+
+def _evidence_by_detection(detections: list[dict[str, Any]]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for d in detections:
+        for eid in d.get("evidence_ids", []):
+            out.setdefault(eid, []).append(f"{d.get('detection_id')} {d.get('detection_name')}")
+    return out
+
+
+def _threat_intel_summary(iocs: list[dict[str, Any]]) -> dict[str, Any]:
+    flagged = [i for i in iocs if i.get("ti_malicious")]
+    internal_only = [i for i in iocs if i.get("internal_evidence")]
+    return {
+        "flagged_in_threat_intel": len(flagged),
+        "observed_internal": len(internal_only),
+        "statement": (
+            "Threat intelligence and internal telemetry are tracked separately. An IOC is "
+            "only treated as a compromise indicator when a malicious TI verdict overlaps with "
+            "internal communication/usage evidence."
+        ),
+    }
+
+
+def _recommended_actions(bundle: ReportBundle) -> dict[str, Any]:
+    immediate: list[str] = []
+    investigation: list[str] = []
+    recovery: list[str] = []
+    prevention: list[str] = []
+
+    for c in bundle.correlations:
+        name = c.get("correlation_name", "")
+        if "account compromise" in name:
+            immediate.append("Review and, if compromise is supported, contain the affected "
+                             "account(s) and trigger a credential reset.")
+        if "post-compromise" in name:
+            immediate.append("Isolate affected endpoint(s) if process execution is confirmed by EDR review.")
+            investigation.append("Review process telemetry on affected hosts for further execution.")
+        if "c2" in name.lower():
+            immediate.append("Correlate C2 destination against firewall/DNS/proxy logs; block only "
+                             "after analyst review confirms the candidate.")
+        if "exfiltration" in name.lower():
+            immediate.append("Preserve evidence of the large transfer (packet captures, firewall logs).")
+            investigation.append("Investigate the destination, source process, and user responsible for "
+                                 "the transfer; compare against baseline.")
+
+    for ioc in bundle.iocs:
+        if ioc.get("ti_malicious") and ioc.get("internal_evidence"):
+            immediate.append(f"{ioc['value']} ({ioc['ioc_type']}): {ioc.get('recommendation', 'act per IOC type')}.")
+
+    if any(d.get("status") == "CONFIRMED" for d in bundle.detections):
+        immediate.append("Incident confirmed by detections: proceed with containment per runbook.")
+
+    investigation.extend([
+        "Authentication logs - review 4624/4625/4768/4769 around the affected accounts.",
+        "Process telemetry / EDR - confirm or rule out process execution tied to evidence IDs.",
+        "Network connections - verify the destinations and protocols cited in evidence.",
+        "DNS logs - resolve destinations for domain IOCs.",
+        "Affected users and related hosts - expand scope using the same source/destination pairs.",
+    ])
+
+    recovery.append("Reset credentials only when account compromise is supported by evidence.")
+    recovery.append("Remove persistence only when persistence is confirmed by evidence.")
+    recovery.append("Restore systems only if required and after forensic preservation.")
+
+    prevention.extend([
+        "Enforce MFA for privileged accounts.",
+        "Implement login rate limiting / lockout and alerting on Anomalous logins.",
+        "Segment networks to limit lateral movement.",
+        "Deploy detection rules for the cited techniques (see MITRE ATT&CK section).",
+        "Ensure EDR coverage on critical assets.",
+    ])
+
+    return {
+        "immediate": sorted(set(immediate)),
+        "investigation": sorted(set(investigation)),
+        "recovery": recovery,
+        "prevention": prevention,
+    }
+
+
+def _unknowns(bundle: ReportBundle) -> list[str]:
+    out = list(bundle.unknowns)
+    for row in bundle.evidence:
+        for key in ("timestamp", "source_ip", "destination_ip", "username", "hostname", "process", "command_line"):
+            if row.get(key) == NOT_AVAILABLE and f"{key} not available for {row.get('evidence_id')}" not in out:
+                out.append(f"{key} not available for {row.get('evidence_id')}")
+    return sorted(set(out))
+
+
+def _executive_summary(bundle: ReportBundle, severity: dict[str, Any], status: str) -> str:
+    parts = []
+    title = bundle.incident.get("title", "Security incident")
+    parts.append(f"{title} is currently {status}. Review by a human analyst is required.")
+    corrs = bundle.correlations
+    if corrs:
+        top = ", ".join(c.get("correlation_name", "") for c in corrs[:3])
+        parts.append(f"Engine findings: {top}.")
+    else:
+        parts.append("No correlating findings were raised from the deterministic correlation engine.")
+    parts.append(
+        f"Overall severity is assessed as {severity.get('severity', 'LOW')} at "
+        f"{severity.get('score', 0)} with confidence {severity.get('confidence_applied', 'MEDIUM')}. "
+        "These values are computed deterministically from evidence, not by the AI."
+    )
+    summary = str(bundle.ai_explanation.get("summary") or "").strip()
+    if summary:
+        parts.append("AI explanation (advisory, evidence is authoritative): " + summary)
+    return " ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# main assembly
+# ---------------------------------------------------------------------------
+def build_report(bundle: ReportBundle) -> dict[str, Any]:
+    incident = default_incident(bundle.incident)
+    detections = list(bundle.detections)
+    correlations = list(bundle.correlations)
+    iocs = list(bundle.iocs)
+    techniques = list(bundle.attack_techniques)
+    severity_section = dict(bundle.severity)
+
+    detections_by_evidence = _evidence_by_detection(detections)
+    timeline = _timeline(bundle, detections_by_evidence)
+    assets = _affected_assets(bundle)
+    actions = _recommended_actions(bundle)
+    unknowns = _unknowns(bundle)
+    ti = _threat_intel_summary(iocs)
+    exec_summary = _executive_summary(bundle, severity_section, incident.get("status", "DETECTED"))
+
+    # evidence summary table (id, ts, type, src->dst, user, process)
+    evidence_summary = [
+        {
+            "evidence_id": e.get("evidence_id"),
+            "timestamp": e.get("timestamp"),
+            "event_type": e.get("event_type"),
+            "log_source": e.get("log_source"),
+            "source_ip": e.get("source_ip"),
+            "destination_ip": e.get("destination_ip"),
+            "username": e.get("username"),
+            "process": e.get("process"),
+            "command_line": e.get("command_line"),
+        }
+        for e in bundle.evidence
+    ]
+
+    report: dict[str, Any] = {
+        "report_schema": "evidence-first-soc-report/v1",
+        "executive_summary": exec_summary,
+        "incident_status": incident.get("status"),
+        "incident": incident,
+        "severity": severity_section,
+        "affected_assets": assets,
+        "evidence_summary": evidence_summary,
+        "evidence": [
+            {k: v for k, v in e.items()} for e in bundle.evidence
+        ],
+        "detection_findings": detections,
+        "correlation_findings": correlations,
+        "attack_timeline": timeline,
+        "ioc_analysis": iocs,
+        "threat_intelligence": ti,
+        "mitre_attack": {
+            "techniques": techniques,
+            "not_confidently_mapped": list(bundle.not_confidently_mapped),
+            "note": ("Technique IDs are produced by a verified mapping table and are gated by "
+                     "evidence. The LLM does not contribute ATT&CK IDs.")
+        },
+        "confidence_assessment": list(bundle.confidence),
+        "impact_assessment": {
+            "status": "not determined automatically",
+            "business_impact": NOT_AVAILABLE,
+            "explanation": ("Business impact requires human judgement. The severity engine "
+                            "factored in telemetry-derived indicators only."),
+        },
+        "recommended_actions": actions,
+        "unknowns_limitations": unknowns,
+        "analyst_review": bundle.analyst_review or default_analyst_review(),
+        "ai_explanation": dict(bundle.ai_explanation),
+        "artifacts": {
+            "raw_input_path": bundle.raw_input_path,
+        },
+    }
+
+    # ---- legacy / compatibility keys -------------------------------------
+    report["incident_overview"] = {
+        "summary": exec_summary,
+        "timestamp": incident.get("reported_at"),
+    }
+    report["affected_assets_legacy"] = {"IPs": assets["IPs"], "users": assets["users"], "domains": assets["domains"]}
+    report["timeline"] = {
+        "events": [
+            {"time": t.get("timestamp"), "description": f"{t.get('evidence_id')}: {t.get('event')}",
+             "evidence_id": t.get("evidence_id")}
+            for t in timeline
+        ]
+    }
+    report["threat_analysis"] = {
+        "indicators_of_compromise": [
+            {"value": i.get("value"), "type": i.get("ioc_type"), "description": i.get("note")}
+            for i in iocs
+        ],
+        "attack_techniques": [
+            {"mitre_id": t.get("technique_id"), "name": t.get("technique_name"),
+             "tactic": t.get("tactic"), "evidence_ids": t.get("evidence_ids"),
+             "confidence": t.get("confidence")}
+            for t in techniques
+        ],
+    }
+    report["risk_assessment"] = {
+        "severity": severity_section.get("severity"),
+        "score": severity_section.get("score"),
+        "justification": "Deterministic severity from evidence factors; see severity block.",
+        "confidence": severity_section.get("confidence_applied"),
+    }
+    report["recommended_actions"][".legacy"] = copy.deepcopy(actions)
+    report["references"] = []
+
+    return report
+
+
+def ai_input(bundle: ReportBundle) -> dict[str, Any]:
+    """The structured, fact-only bundle handed to the AI for explanation."""
+    return {
+        "incident": bundle.incident,
+        "evidence": bundle.evidence,
+        "detections": bundle.detections,
+        "correlations": bundle.correlations,
+        "iocs": bundle.iocs,
+        "attack_techniques": bundle.attack_techniques,
+        "confidence": bundle.confidence,
+        "severity": bundle.severity,
+        "unknowns": bundle.unknowns,
+    }
+
+
+def save_report(report: dict[str, Any], path) -> None:
+    import os
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(report, fh, indent=2, default=str)
+
+
+__all__ = ["ReportBundle", "build_report", "ai_input", "save_report",
+           "default_analyst_review", "default_incident"]

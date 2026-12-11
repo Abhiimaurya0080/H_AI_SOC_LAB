@@ -1,0 +1,21 @@
+# Runtime dependencies for the AI SOC Lab pipeline.
+#
+# Tested on CPython 3.13.7. The Wazuh integration, the offline pipeline and the
+# test suite all work with nothing else installed.
+#
+# Every other import in this project is either the standard library or a
+# first-party module in this repository.
+
+# HTTP client: Wazuh Indexer queries, IOC threat-intelligence providers, and
+# the Ollama explanation client. Required.
+requests>=2.32,<3
+
+# PDF report generation. Imported as `fpdf`; `fpdf.fonts.FontFace` was added in
+# fpdf2 2.7, so the floor is deliberate. Only needed for the PDF artifact -
+# pass --no-pdf to run without it.
+fpdf2>=2.8,<3
+
+# Optional. Lets a local .env file supply WAZUH_INDEXER_* without exporting
+# them in the shell. The import is guarded and a broken or missing .env is
+# ignored, so the pipeline runs fine without this package.
+python-dotenv>=1.0,<2
