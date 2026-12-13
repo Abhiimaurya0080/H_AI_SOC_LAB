@@ -103,11 +103,22 @@ No Wazuh, no network required.
 ```powershell
 python main.py --input data\critical_alert.jsonl --offline
 python main.py --input data\spearphishing_campaign.jsonl --offline
+
+# five clearly-labelled synthetic SOC scenarios (brute force, PowerShell,
+# encoded PowerShell, credential-dump reference, privileged group change)
+python main.py --input data\simulated_attack_scenarios.jsonl --offline --skip-enrich
 ```
 
 Runs the full chain and writes reports to `output/`. `--offline` disables the
 LLM and uses the deterministic explanation. Captured Wazuh exports are
 auto-detected and replayed through the Wazuh stages.
+
+The simulated dataset is **fabricated test data**: every event carries a
+`_simulated`/`simulation` marker, evidence metadata records
+`data_provenance = SIMULATED`, and the incident title and Markdown/PDF report
+carry a `[SIMULATED]` banner. Genuine Wazuh telemetry is labelled
+`REAL_WAZUH_TELEMETRY`. See `docs/SIMULATED_SCENARIOS.md` for the scenario table,
+expected findings and exact output commands.
 
 ### B. Live Wazuh mode
 
@@ -201,6 +212,7 @@ python -m pytest tests -q
 ```
 main.py              CLI + offline run pipeline
 wazuh_pipeline.py    live-Wazuh orchestration
+simulation.py        simulated-vs-real provenance helpers
 ingestion/           file loader + Wazuh Indexer client + raw store
 normalization/       generic + Wazuh 4.9 adapters
 evidence/            evidence model + store
@@ -211,7 +223,7 @@ mapper/attack_map.py verified MITRE ATT&CK mapping
 risk/                confidence + severity engines
 reporting/           report builder
 ai_report/           Ollama explanation + Markdown/PDF rendering
-docs/                Wazuh integration + Windows validation
+docs/                Wazuh integration, Windows validation, simulated scenarios
 tests/               mocked pytest suite
 data/, output/       inputs and generated reports (see .gitignore)
 ```

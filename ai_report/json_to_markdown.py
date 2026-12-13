@@ -324,7 +324,32 @@ def build_markdown(report, enrichment=None):
 
     lines.append("# AI SOC Lab — Incident Report")
     lines.append("")
+    simulation = report.get("simulation") or {}
+    provenance = report.get("data_provenance")
+    if simulation.get("all_simulated") or provenance == "SIMULATED":
+        scenarios = ", ".join(
+            f"{s.get('scenario_id')}: {s.get('scenario_name')}"
+            for s in simulation.get("scenarios", []) if s.get("scenario_id")
+        )
+        lines.append("> **SIMULATED DATASET — NOT REAL TELEMETRY.** Every event in this "
+                     "report was fabricated for pipeline validation. It does not describe "
+                     "an actual security incident.")
+        if scenarios:
+            lines.append(f"> Scenarios: {scenarios}.")
+        if simulation.get("disclaimer"):
+            lines.append(f"> {simulation['disclaimer']}")
+        lines.append("")
+    elif provenance == "MIXED_SIMULATED_AND_REAL":
+        lines.append("> **MIXED PROVENANCE.** This report combines simulated events with "
+                     "non-simulated input. Synthetic events are marked in the evidence metadata.")
+        lines.append("")
+    elif provenance == "REAL_WAZUH_TELEMETRY":
+        lines.append("> **Data provenance: REAL WAZUH TELEMETRY.** The events come from a "
+                     "captured Wazuh alert export analyzed without modification.")
+        lines.append("")
     lines.append(f"> **Severity:** `{_svc(sev)}` | **Status:** `{_svc(status)}` | **Generated:** {generated}")
+    if provenance:
+        lines.append(f"> **Data provenance:** `{provenance}`")
     lines.append("")
     lines.append("---")
     lines.append("")

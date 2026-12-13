@@ -27,6 +27,8 @@ HARD RULES - NEVER:
     (a judgement only a human can make). Never present an INFERENCE as a FACT.
 12. Never describe a large data transfer as exfiltration, or periodic traffic as
     command-and-control, unless the input says so in those words.
+13. If the input marks the data as SIMULATED, state clearly that the dataset is
+    simulated and that no real incident is described.
 
 Provide a concise narrative explanation (a few paragraphs) that an analyst can trust.
 Do not repeat every evidence line; summarize the story and cite evidence IDs for the key points."""

@@ -19,6 +19,9 @@ or Wazuh deployment is required.
 ```powershell
 python main.py --input data\critical_alert.jsonl --offline
 python main.py --input data\spearphishing_campaign.jsonl --offline
+
+# five explicitly marked synthetic SOC scenarios
+python main.py --input data\simulated_attack_scenarios.jsonl --offline --skip-enrich
 ```
 
 They exercise the full chain — detection, correlation, IOC enrichment (cached),
@@ -34,6 +37,12 @@ ATT&CK mapping, severity/confidence, and reporting — and write new artifacts t
 
 Run a captured Wazuh export through the same path by pointing `--input` at it;
 Wazuh-shaped documents are auto-detected and replayed through the Wazuh stages.
+
+The simulated dataset is fabricated: every event is marked `_simulated: true`
+with a `simulation` block, the report records `data_provenance = SIMULATED`, and
+the incident title plus Markdown/PDF banner say `[SIMULATED]`. A genuine Wazuh
+export is labelled `REAL_WAZUH_TELEMETRY` instead. The five scenarios and their
+expected findings are listed in `docs/SIMULATED_SCENARIOS.md`.
 
 ---
 

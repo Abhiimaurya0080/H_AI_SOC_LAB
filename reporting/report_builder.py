@@ -13,6 +13,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from simulation import (
+    MIXED_PROVENANCE,
+    REAL_WAZUH_PROVENANCE,
+    SIMULATED_PROVENANCE,
+    provenance_for_incident,
+)
+
 NOT_AVAILABLE = "Not available in telemetry"
 
 EVENT_INTERPRETATION: dict[str, str] = {
@@ -43,6 +50,7 @@ class ReportBundle:
     ai_explanation: dict[str, Any] = field(default_factory=dict)
     analyst_review: dict[str, Any] = field(default_factory=dict)
     unknowns: list[str] = field(default_factory=list)
+    simulation: dict[str, Any] = field(default_factory=dict)
     raw_input_path: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
@@ -59,6 +67,7 @@ class ReportBundle:
             "ai_explanation": dict(self.ai_explanation),
             "analyst_review": dict(self.analyst_review),
             "unknowns": list(self.unknowns),
+            "simulation": dict(self.simulation),
         }
 
 
@@ -226,8 +235,23 @@ def _unknowns(bundle: ReportBundle) -> list[str]:
     return sorted(set(out))
 
 
-def _executive_summary(bundle: ReportBundle, severity: dict[str, Any], status: str) -> str:
-    parts = []
+def _provenance_notice(provenance: str, simulation: dict[str, Any]) -> str:
+    if provenance == SIMULATED_PROVENANCE:
+        return ("SIMULATED DATASET: every event in this report was fabricated for pipeline "
+                "validation. It is not real telemetry and does not describe an actual incident.")
+    if provenance == MIXED_PROVENANCE:
+        return ("MIXED PROVENANCE: this report combines simulated events with non-simulated "
+                "input. Synthetic events are marked in the evidence metadata and must not be "
+                "read as real telemetry.")
+    if provenance == REAL_WAZUH_PROVENANCE:
+        return ("Data provenance: real Wazuh alert telemetry, analyzed from the original export "
+                "without modification.")
+    return "Data provenance: offline input file."
+
+
+def _executive_summary(bundle: ReportBundle, severity: dict[str, Any], status: str,
+                       provenance: str, simulation: dict[str, Any]) -> str:
+    parts = [_provenance_notice(provenance, simulation)]
     title = bundle.incident.get("title", "Security incident")
     parts.append(f"{title} is currently {status}. Review by a human analyst is required.")
     corrs = bundle.correlations
@@ -252,6 +276,16 @@ def _executive_summary(bundle: ReportBundle, severity: dict[str, Any], status: s
 # ---------------------------------------------------------------------------
 def build_report(bundle: ReportBundle) -> dict[str, Any]:
     incident = default_incident(bundle.incident)
+    simulation = dict(bundle.simulation or incident.get("simulation") or {})
+    provenance = provenance_for_incident(incident, simulation)
+    incident["data_provenance"] = provenance
+    incident["simulation"] = simulation or None
+    incident["simulated"] = bool(simulation.get("all_simulated"))
+    if provenance == SIMULATED_PROVENANCE:
+        title = str(incident.get("title") or "Security incident")
+        if not title.startswith("[SIMULATED]"):
+            incident["title"] = f"[SIMULATED] {title}"
+
     detections = list(bundle.detections)
     correlations = list(bundle.correlations)
     iocs = list(bundle.iocs)
@@ -264,7 +298,9 @@ def build_report(bundle: ReportBundle) -> dict[str, Any]:
     actions = _recommended_actions(bundle)
     unknowns = _unknowns(bundle)
     ti = _threat_intel_summary(iocs)
-    exec_summary = _executive_summary(bundle, severity_section, incident.get("status", "DETECTED"))
+    exec_summary = _executive_summary(bundle, severity_section,
+                                      incident.get("status", "DETECTED"),
+                                      provenance, simulation)
 
     # evidence summary table (id, ts, type, src->dst, user, process)
     evidence_summary = [
@@ -278,6 +314,8 @@ def build_report(bundle: ReportBundle) -> dict[str, Any]:
             "username": e.get("username"),
             "process": e.get("process"),
             "command_line": e.get("command_line"),
+            "simulated": (e.get("metadata") or {}).get("simulated"),
+            "data_provenance": (e.get("metadata") or {}).get("data_provenance"),
         }
         for e in bundle.evidence
     ]
@@ -285,6 +323,7 @@ def build_report(bundle: ReportBundle) -> dict[str, Any]:
     report: dict[str, Any] = {
         "report_schema": "evidence-first-soc-report/v1",
         "executive_summary": exec_summary,
+        "data_provenance": provenance,
         "incident_status": incident.get("status"),
         "incident": incident,
         "severity": severity_section,
@@ -319,6 +358,9 @@ def build_report(bundle: ReportBundle) -> dict[str, Any]:
             "raw_input_path": bundle.raw_input_path,
         },
     }
+
+    if simulation:
+        report["simulation"] = simulation
 
     # ---- legacy / compatibility keys -------------------------------------
     report["incident_overview"] = {
@@ -359,8 +401,15 @@ def build_report(bundle: ReportBundle) -> dict[str, Any]:
 
 def ai_input(bundle: ReportBundle) -> dict[str, Any]:
     """The structured, fact-only bundle handed to the AI for explanation."""
+    incident = dict(bundle.incident)
+    if bundle.simulation:
+        incident.setdefault("simulation", dict(bundle.simulation))
+        if bundle.simulation.get("all_simulated"):
+            incident.setdefault("data_provenance", SIMULATED_PROVENANCE)
+        elif bundle.simulation.get("is_simulated"):
+            incident.setdefault("data_provenance", MIXED_PROVENANCE)
     return {
-        "incident": bundle.incident,
+        "incident": incident,
         "evidence": bundle.evidence,
         "detections": bundle.detections,
         "correlations": bundle.correlations,

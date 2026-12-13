@@ -26,6 +26,7 @@ from typing import Any, Iterable, Optional
 
 from ingestion.wazuh_client import parse_timestamp
 from normalization.normalizer import NormalizedEvent
+from simulation import REAL_WAZUH_PROVENANCE, simulation_metadata
 
 # ---------------------------------------------------------------------------
 # Windows event-id vocabulary (deterministic, no guessing)
@@ -563,10 +564,16 @@ def wazuh_metadata(doc: dict[str, Any], event_id: Optional[int] = None) -> dict[
     powershell = powershell_evidence(doc, event_id)
     logon_type = _as_int(_ci_get(event_data, "LogonType"))
     parsed_timestamp = parse_timestamp(wazuh_timestamp(doc))
+    simulation = simulation_metadata(doc)
 
     return {
         # provenance ---------------------------------------------------------
         "source": "wazuh",
+        "simulated": bool(simulation),
+        "data_provenance": simulation.get("data_provenance", REAL_WAZUH_PROVENANCE),
+        "simulation_scenario_id": simulation.get("simulation_scenario_id"),
+        "simulation_scenario_name": simulation.get("simulation_scenario_name"),
+        "simulation_dataset": simulation.get("simulation_dataset"),
         "wazuh_alert_id": wazuh_alert_id(doc),
         "wazuh_timestamp": wazuh_timestamp(doc),
         "wazuh_event_time_utc": parsed_timestamp.isoformat() if parsed_timestamp else None,

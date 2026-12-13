@@ -199,8 +199,13 @@ def deterministic_explanation(ai_input_data: dict[str, Any]) -> dict[str, Any]:
     severity = ai_input_data.get("severity", {})
     evidence = ai_input_data.get("evidence", [])
     techniques = ai_input_data.get("attack_techniques", [])
+    incident = ai_input_data.get("incident") or {}
+    provenance = incident.get("data_provenance") or (incident.get("simulation") or {}).get("data_provenance")
 
     points = []
+    if provenance == "SIMULATED":
+        points.append("[FACT] This report uses a simulated dataset: every event was fabricated "
+                      "for pipeline validation and does not describe an actual incident.")
     for c in correlations:
         eids = ", ".join(c.get("evidence_ids", []))
         points.append(f"[FACT] {c.get('correlation_name')} (evidence {eids}): {c.get('conclusion')}")
@@ -246,6 +251,9 @@ def deterministic_explanation(ai_input_data: dict[str, Any]) -> dict[str, Any]:
         })
 
     summary_parts = []
+    if provenance == "SIMULATED":
+        summary_parts.append("This dataset is SIMULATED: the events were fabricated to test the "
+                             "pipeline and are not real telemetry.")
     if correlations:
         summary_parts.append("The deterministic engines identified the following correlated findings: "
                              + "; ".join(c.get("correlation_name", "") for c in correlations) + ".")

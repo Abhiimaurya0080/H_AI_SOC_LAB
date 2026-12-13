@@ -47,6 +47,7 @@ from wazuh_pipeline import build_ioc_only_view  # noqa: E402
 from enrichment.ioc_enricher import Cache  # noqa: E402
 from reporting import ReportBundle, ai_input, build_report, default_analyst_review  # noqa: E402
 from risk import assess_correlation_confidence, assess_severity  # noqa: E402
+from simulation import SIMULATED_PROVENANCE, apply_simulation_to_incident  # noqa: E402
 
 
 def now_iso() -> str:
@@ -361,14 +362,15 @@ def main() -> None:
     # ------------------------------------------------------------------
     # 12. AI explanation
     # ------------------------------------------------------------------
+    incident = apply_simulation_to_incident({
+        "run_id": run_id,
+        "input_file": args.input,
+        "status": "DETECTED",
+        "title": f"Alert triage: {ts}",
+        "reported_at": now_iso(),
+    }, raw_events)
     bundle = ReportBundle(
-        incident={
-            "run_id": run_id,
-            "input_file": args.input,
-            "status": "DETECTED",
-            "title": f"Alert triage: {ts}",
-            "reported_at": now_iso(),
-        },
+        incident=incident,
         evidence=[e.as_dict() for e in store.items()],
         detections=[d.to_dict() for d in detections],
         correlations=[c.to_dict() for c in correlations],
@@ -379,6 +381,7 @@ def main() -> None:
         severity=severity.to_dict(),
         analyst_review=default_analyst_review(),
         unknowns=unknowns,
+        simulation=incident.get("simulation") or {},
         raw_input_path=args.input,
     )
 
@@ -410,8 +413,11 @@ def main() -> None:
     md_path = output_dir / f"{ts}_report.md"
     md_path.write_text(md_text, encoding="utf-8")
 
+    pdf_title = f"AI SOC Lab Incident Report - {ts}"
+    if incident.get("data_provenance") == SIMULATED_PROVENANCE:
+        pdf_title = f"[SIMULATED] {pdf_title}"
     pdf_path = write_pdf(md_text, output_dir / f"{ts}_report.pdf",
-                         f"AI SOC Lab Incident Report - {ts}", enabled=not args.no_pdf)
+                         pdf_title, enabled=not args.no_pdf)
     if pdf_path is not None:
         pdf_path = str(pdf_path)
 
@@ -434,6 +440,11 @@ def main() -> None:
     print("\n" + "=" * 72)
     print(f"EVIDENCE-FIRST SOC PIPELINE COMPLETE  |  run_id={run_id}")
     print("=" * 72)
+    provenance = incident.get("data_provenance")
+    if provenance:
+        suffix = (" (fabricated test events - not real telemetry)"
+                  if provenance == SIMULATED_PROVENANCE else "")
+        print(f"  data provenance     : {provenance}{suffix}")
     print(f"  evidence items      : {len(store)}")
     print(f"  detections          : {len(detections)}")
     for d in detections:
@@ -529,6 +540,7 @@ def report_wazuh_result(args, result, run_id: str, ts: str, output_dir: Path,
     detections = result.detections
     correlations = result.correlations
     raw_events = list(result.documents)
+    incident = apply_simulation_to_incident(incident, raw_events)
 
     # --- artifacts that the offline path already produces -------------------
     norm_dir = output_dir / "normalized"
@@ -597,6 +609,7 @@ def report_wazuh_result(args, result, run_id: str, ts: str, output_dir: Path,
         severity=severity.to_dict(),
         analyst_review=default_analyst_review(),
         unknowns=unknowns,
+        simulation=incident.get("simulation") or {},
         raw_input_path=raw_input_path,
     )
 
@@ -621,8 +634,11 @@ def report_wazuh_result(args, result, run_id: str, ts: str, output_dir: Path,
     md_path = output_dir / f"{ts}_report.md"
     md_path.write_text(md_text, encoding="utf-8")
 
+    pdf_title = f"AI SOC Lab Wazuh Report - {ts}"
+    if incident.get("data_provenance") == SIMULATED_PROVENANCE:
+        pdf_title = f"[SIMULATED] {pdf_title}"
     pdf_path = write_pdf(md_text, output_dir / f"{ts}_report.pdf",
-                         f"AI SOC Lab Wazuh Report - {ts}", enabled=not args.no_pdf)
+                         pdf_title, enabled=not args.no_pdf)
     if pdf_path is not None:
         pdf_path = str(pdf_path)
 
@@ -635,6 +651,11 @@ def report_wazuh_result(args, result, run_id: str, ts: str, output_dir: Path,
 
     from wazuh_pipeline import summarize
     print(summarize(result))
+    provenance = incident.get("data_provenance")
+    if provenance:
+        suffix = (" (fabricated test events - not real telemetry)"
+                  if provenance == SIMULATED_PROVENANCE else "")
+        print(f"  data provenance     : {provenance}{suffix}")
     print(f"  iocs analyzed       : {len(ioc_analyses)} "
           f"({sum(1 for i in ioc_analyses if i.ti_malicious)} flagged by threat intel)")
     print(f"  attack techniques   : {len(techniques)} mapped, {len(unmapped)} not confidently mapped")
