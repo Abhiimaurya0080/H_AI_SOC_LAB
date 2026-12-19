@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -178,45 +179,28 @@ def _recommended_actions(bundle: ReportBundle) -> dict[str, Any]:
     for c in bundle.correlations:
         name = c.get("correlation_name", "")
         if "account compromise" in name:
-            immediate.append("Review and, if compromise is supported, contain the affected "
-                             "account(s) and trigger a credential reset.")
+            investigation.append("Review authentication history and account ownership for the correlated account; an analyst decides whether further account action is warranted.")
         if "post-compromise" in name:
-            immediate.append("Isolate affected endpoint(s) if process execution is confirmed by EDR review.")
-            investigation.append("Review process telemetry on affected hosts for further execution.")
+            investigation.append("Review EDR process telemetry and parent/child activity for the correlated endpoint evidence.")
         if "c2" in name.lower():
-            immediate.append("Correlate C2 destination against firewall/DNS/proxy logs; block only "
-                             "after analyst review confirms the candidate.")
+            investigation.append("Validate the candidate network destination against firewall, DNS, and proxy logs; an analyst reviews any response decision.")
         if "exfiltration" in name.lower():
-            immediate.append("Preserve evidence of the large transfer (packet captures, firewall logs).")
-            investigation.append("Investigate the destination, source process, and user responsible for "
-                                 "the transfer; compare against baseline.")
+            investigation.append("Preserve relevant transfer telemetry and compare destination, process, user, and volume with the normal baseline.")
 
     for ioc in bundle.iocs:
-        if ioc.get("ti_malicious") and ioc.get("internal_evidence"):
-            immediate.append(f"{ioc['value']} ({ioc['ioc_type']}): {ioc.get('recommendation', 'act per IOC type')}.")
-
-    if any(d.get("status") == "CONFIRMED" for d in bundle.detections):
-        immediate.append("Incident confirmed by detections: proceed with containment per runbook.")
-
-    investigation.extend([
-        "Authentication logs - review 4624/4625/4768/4769 around the affected accounts.",
-        "Process telemetry / EDR - confirm or rule out process execution tied to evidence IDs.",
-        "Network connections - verify the destinations and protocols cited in evidence.",
-        "DNS logs - resolve destinations for domain IOCs.",
-        "Affected users and related hosts - expand scope using the same source/destination pairs.",
-    ])
-
-    recovery.append("Reset credentials only when account compromise is supported by evidence.")
-    recovery.append("Remove persistence only when persistence is confirmed by evidence.")
-    recovery.append("Restore systems only if required and after forensic preservation.")
-
-    prevention.extend([
-        "Enforce MFA for privileged accounts.",
-        "Implement login rate limiting / lockout and alerting on Anomalous logins.",
-        "Segment networks to limit lateral movement.",
-        "Deploy detection rules for the cited techniques (see MITRE ATT&CK section).",
-        "Ensure EDR coverage on critical assets.",
-    ])
+        kind = ioc.get("ioc_type")
+        value = ioc.get("value", "")
+        ref = ", ".join(ioc.get("internal_evidence") or [])
+        if kind in {"IP", "Domain", "URL"}:
+            investigation.append(f"Network indicator {value}: validate the connection in network telemetry" + (f" ({ref})" if ref else "") + ".")
+        elif kind == "Hash":
+            investigation.append(f"File hash {value}: search endpoint telemetry and verify matching files" + (f" ({ref})" if ref else "") + ".")
+        elif kind == "File":
+            investigation.append(f"Observed executable {value}: verify its path and signature and review endpoint process telemetry" + (f" ({ref})" if ref else "") + ".")
+        elif kind == "User":
+            investigation.append(f"Observed account {value}: review authentication events, account ownership, and recent changes" + (f" ({ref})" if ref else "") + ".")
+        elif kind == "Host":
+            investigation.append(f"Observed host {value}: confirm asset ownership and review endpoint telemetry" + (f" ({ref})" if ref else "") + ".")
 
     return {
         "immediate": sorted(set(immediate)),
@@ -260,12 +244,16 @@ def _executive_summary(bundle: ReportBundle, severity: dict[str, Any], status: s
         parts.append(f"Engine findings: {top}.")
     else:
         parts.append("No correlating findings were raised from the deterministic correlation engine.")
+    confidence = severity.get("confidence_applied")
+    confidence_text = confidence if confidence in {"LOW", "MEDIUM", "HIGH"} else "Not available"
     parts.append(
         f"Overall severity is assessed as {severity.get('severity', 'LOW')} at "
-        f"{severity.get('score', 0)} with confidence {severity.get('confidence_applied', 'MEDIUM')}. "
+        f"{severity.get('score', 0)} with confidence {confidence_text}. "
         "These values are computed deterministically from evidence, not by the AI."
     )
     summary = str(bundle.ai_explanation.get("summary") or "").strip()
+    summary = re.sub(r"[^.!?]*\bconfidence\b[^.!?]*[.!?]?", "", summary,
+                     flags=re.IGNORECASE).strip()
     if summary:
         parts.append("AI explanation (advisory, evidence is authoritative): " + summary)
     return " ".join(parts)
@@ -306,19 +294,61 @@ def build_report(bundle: ReportBundle) -> dict[str, Any]:
     evidence_summary = [
         {
             "evidence_id": e.get("evidence_id"),
-            "timestamp": e.get("timestamp"),
+            "timestamp": e.get("timestamp") or NOT_AVAILABLE,
             "event_type": e.get("event_type"),
             "log_source": e.get("log_source"),
-            "source_ip": e.get("source_ip"),
-            "destination_ip": e.get("destination_ip"),
-            "username": e.get("username"),
-            "process": e.get("process"),
-            "command_line": e.get("command_line"),
+            "source_ip": e.get("source_ip") or NOT_AVAILABLE,
+            "destination_ip": e.get("destination_ip") or NOT_AVAILABLE,
+            "username": e.get("username") or NOT_AVAILABLE,
+            "hostname": e.get("hostname") or NOT_AVAILABLE,
+            "process": e.get("process") or NOT_AVAILABLE,
+            "command_line": e.get("command_line") or NOT_AVAILABLE,
             "simulated": (e.get("metadata") or {}).get("simulated"),
             "data_provenance": (e.get("metadata") or {}).get("data_provenance"),
         }
         for e in bundle.evidence
     ]
+
+    confidence_rows = list(bundle.confidence)
+    authoritative_confidence = severity_section.get("confidence_applied")
+    if authoritative_confidence not in {"LOW", "MEDIUM", "HIGH"}:
+        authoritative_confidence = None
+    overall_rows = [row for row in confidence_rows
+                    if str(row.get("target", "")).strip().lower() == "overall"]
+    confidence_rows = [row for row in confidence_rows
+                       if str(row.get("target", "")).strip().lower() != "overall"]
+    if overall_rows:
+        overall = dict(overall_rows[0])
+        if authoritative_confidence:
+            overall["confidence"] = authoritative_confidence
+        confidence_rows.append(overall)
+    elif authoritative_confidence:
+        confidence_rows.append({
+            "target": "overall",
+            "confidence": authoritative_confidence,
+            "score": None,
+            "reasons": ["Authoritative overall confidence from deterministic severity assessment."],
+            "unknowns": list(bundle.unknowns),
+        })
+
+    ai_explanation = dict(bundle.ai_explanation)
+    if authoritative_confidence:
+        ai_explanation["confidence_statement"] = (
+            f"The authoritative deterministic confidence assessment is {authoritative_confidence}. "
+            "The AI does not assign confidence."
+        )
+    else:
+        ai_explanation["confidence_statement"] = (
+            "Confidence is not available: the deterministic pipeline did not produce an assessment."
+        )
+    if ai_explanation.get("summary"):
+        # Confidence belongs to the deterministic engine. Remove model sentences
+        # that could introduce a competing assessment; the authoritative value
+        # is rendered directly above and in the confidence section.
+        ai_explanation["summary"] = re.sub(
+            r"[^.!?]*\bconfidence\b[^.!?]*[.!?]?", "",
+            str(ai_explanation["summary"]), flags=re.IGNORECASE,
+        ).strip()
 
     report: dict[str, Any] = {
         "report_schema": "evidence-first-soc-report/v1",
@@ -343,7 +373,7 @@ def build_report(bundle: ReportBundle) -> dict[str, Any]:
             "note": ("Technique IDs are produced by a verified mapping table and are gated by "
                      "evidence. The LLM does not contribute ATT&CK IDs.")
         },
-        "confidence_assessment": list(bundle.confidence),
+        "confidence_assessment": confidence_rows,
         "impact_assessment": {
             "status": "not determined automatically",
             "business_impact": NOT_AVAILABLE,
@@ -353,7 +383,7 @@ def build_report(bundle: ReportBundle) -> dict[str, Any]:
         "recommended_actions": actions,
         "unknowns_limitations": unknowns,
         "analyst_review": bundle.analyst_review or default_analyst_review(),
-        "ai_explanation": dict(bundle.ai_explanation),
+        "ai_explanation": ai_explanation,
         "artifacts": {
             "raw_input_path": bundle.raw_input_path,
         },
@@ -416,6 +446,7 @@ def ai_input(bundle: ReportBundle) -> dict[str, Any]:
         "iocs": bundle.iocs,
         "attack_techniques": bundle.attack_techniques,
         "confidence": bundle.confidence,
+        "overall_confidence": bundle.severity.get("confidence_applied"),
         "severity": bundle.severity,
         "unknowns": bundle.unknowns,
     }

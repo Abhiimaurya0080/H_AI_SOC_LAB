@@ -264,8 +264,10 @@ def deterministic_explanation(ai_input_data: dict[str, Any]) -> dict[str, Any]:
                              "supporting evidence IDs; no conclusion exceeds its evidence.")
     else:
         summary_parts.append("No detections were triggered.")
-    summary_parts.append(f"Severity was assessed as {severity.get('severity', 'LOW')} with confidence "
-                         f"{severity.get('confidence_applied', 'MEDIUM')}.")
+    confidence_value = severity.get("confidence_applied")
+    confidence_value = confidence_value if confidence_value in {"LOW", "MEDIUM", "HIGH"} else "Not available"
+    summary_parts.append(f"Severity was assessed as {severity.get('severity', 'LOW')} with deterministic confidence "
+                         f"{confidence_value}.")
     if unknowns:
         summary_parts.append(f"Limitations: {'; '.join(unknowns[:8])}.")
     summary_parts.append("Statements above are FACT unless marked INFERENCE; every conclusion "
@@ -275,9 +277,8 @@ def deterministic_explanation(ai_input_data: dict[str, Any]) -> dict[str, Any]:
         "summary": " ".join(summary_parts),
         "key_points": points,
         "confidence_statement": (
-            "Confidence values were assigned by the confidence engine from evidence strength, "
-            "correlation structure, threat-intelligence support and uncertainty. See the "
-            "confidence_assessment section."
+            f"The authoritative deterministic confidence assessment is {confidence_value}. "
+            "The AI does not assign confidence. See the confidence_assessment section."
         ),
         "unknowns_statement": "; ".join(unknowns) if unknowns else "No explicit unknowns recorded.",
         "claims": claims,

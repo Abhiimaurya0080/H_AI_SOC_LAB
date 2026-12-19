@@ -101,15 +101,17 @@ def test_spearphishing_maps_t1566_001_and_t1204_002():
 
 def test_credential_execution_confirms_t1003_001_mapping():
     store = make_store([
-        blank_item(event_type="lsass_memory_access", process="powerdump.exe",
-                   metadata={"execution_confirmed": True}),
+        blank_item(event_type="process_execution", event_id=4688, log_source="wazuh",
+                   process=r"C:\Tools\procdump.exe",
+                   command_line=r"procdump.exe -ma C:\Windows\System32\lsass.exe",
+                   metadata={"execution_confirmed": False, "windows_channel": "Security"}),
     ])
     dets = DetectionEngine().run(store)
     report = _run(store, dets)
     tids = {t.technique_id for t in report.techniques}
     assert {"T1003", "T1003.001"} <= tids
     t1003_001 = next(t for t in report.techniques if t.technique_id == "T1003.001")
-    assert t1003_001.confidence == "HIGH"
+    assert t1003_001.confidence == "MEDIUM"
 
 
 def test_download_mapping_reads_detection_explanation():

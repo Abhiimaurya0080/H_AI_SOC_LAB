@@ -114,15 +114,19 @@ def test_s3_encoded_powershell(simulated_documents):
     assert powershell.metadata["encoded"] is True
 
 
-def test_s4_credential_dump_is_reference_only(simulated_documents):
+def test_s4_process_creation_is_execution_evidence_but_not_incident_confirmation(simulated_documents):
     docs = scenario_documents(simulated_documents, "S4")
     result, rules = rules_for(docs)
     assert "CREDENTIAL_DUMP" in rules
     assert "SUSPICIOUS_PROCESS" in rules
     dump = next(d for d in result.detections if d.rule_id == "CREDENTIAL_DUMP")
-    assert dump.metadata["execution_confirmed"] is False
-    assert dump.metadata["reference_only"] is True
-    assert "reference" in dump.detection_name.lower()
+    assert dump.metadata["execution_confirmed"] is True
+    assert dump.confidence == "HIGH"
+    assert dump.severity_candidate == "MEDIUM"
+    assert dump.status == "SUSPECTED"
+    assert "successful memory access" in dump.explanation.lower()
+    assert dump.metadata["reference_only"] is False
+    assert "process execution" in dump.detection_name.lower()
 
 
 def test_s5_privileged_group_change(simulated_documents):

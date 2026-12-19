@@ -29,6 +29,53 @@ ENCODED_PS_RE = re.compile(r"(?:-enc(?:oded)?command\b|-[e]\s+\w+|encodedcommand
 CRED_TOOL_RE = re.compile(
     r"mimikatz|sekurlsa|procdump|comsvcs\.dll|ntds\.dit|sam\.hiv|lsass(?:\.exe|-e)|\bwce\b|cachedump|nvault\."
     r"dll|vaultcmd|wordlist|dumpit", re.IGNORECASE)
+_CREDENTIAL_EXEC_TOOL_RE = re.compile(
+    r"\b(?:mimikatz(?:\.exe)?|sekurlsa|procdump(?:64)?(?:\.exe)?|comsvcs\.dll|"
+    r"dumpit(?:\.exe)?|cachedump(?:\.exe)?|wce(?:\.exe)?)\b", re.IGNORECASE)
+_CREDENTIAL_EXEC_IMAGE_RE = re.compile(
+    r"^(?:mimikatz|procdump(?:64)?|dumpit|cachedump|wce)(?:\.exe)?$", re.IGNORECASE)
+LSASS_TARGET_RE = re.compile(r"\blsass(?:\.exe)?\b", re.IGNORECASE)
+
+
+def trustworthy_credential_execution(item: EvidenceItem) -> bool:
+    """Require structured process creation evidence for a credential-tool run.
+
+    The raw ``execution_confirmed`` metadata flag is intentionally ignored: it
+    may have originated in an untrusted alert payload.  The canonical event
+    type, known Windows process-creation event ID, source, process/command, and
+    LSASS target must all agree.
+    """
+    if item.event_type not in {"process_execution", "process_creation", "process_start"}:
+        return False
+    try:
+        event_id = int(item.event_id)
+    except (TypeError, ValueError):
+        return False
+    source = str(item.log_source or "").strip().lower()
+    if event_id == 4688:
+        if source == "wazuh":
+            channel = str((item.metadata or {}).get("windows_channel") or "").strip().lower()
+            source_ok = channel in {"security", "microsoft-windows-security-auditing"}
+        else:
+            source_ok = "security" in source or source == "windows"
+    elif event_id == 1:
+        source_ok = "sysmon" in source or (
+            source == "wazuh"
+            and "sysmon" in str((item.metadata or {}).get("windows_channel") or "").lower()
+        )
+    else:
+        return False
+    process_text = " ".join((str(item.process or ""), str(item.command_line or "")))
+    image = str(item.process or "").replace("/", "\\").rsplit("\\", 1)[-1]
+    direct_tool = bool(_CREDENTIAL_EXEC_IMAGE_RE.fullmatch(image))
+    comsvcs_invocation = (
+        image.lower() == "rundll32.exe"
+        and "comsvcs.dll" in str(item.command_line or "").lower()
+        and re.search(r"\bminidump\b", str(item.command_line or ""), re.IGNORECASE)
+    )
+    return bool(source_ok and (direct_tool or comsvcs_invocation)
+                and _CREDENTIAL_EXEC_TOOL_RE.search(process_text)
+                and LSASS_TARGET_RE.search(process_text))
 
 SUSPICIOUS_PROCESSES = {
     "mshta.exe", "wscript.exe", "cscript.exe", "rundll32.exe", "regsvr32.exe",
@@ -227,19 +274,21 @@ def rule_credential_dump(evidences: list[EvidenceItem]) -> Optional[DetectionMat
     reference_ids: list[str] = []
     for e in refs + lsass + cmdline:
         eids = e.evidence_id
-        is_exec = e.event_type in {"process_execution", "process_creation", "process_start",
-                                   "image_load", "lsass_memory_access"}
-        if is_exec and e.metadata.get("execution_confirmed"):
+        if trustworthy_credential_execution(e):
             execution_ids.append(eids)
         else:
             reference_ids.append(eids)
 
     if execution_ids:
-        name = "Credential dumping activity"
+        name = "Credential-dumping process execution observed"
         confidence = "HIGH"
-        sev = "HIGH"
-        expl = ("Credential-dumping tooling observed with execution evidence. "
-                "This is a confirmed credential-access indicator.")
+        # The process creation and LSASS target arguments are directly observed,
+        # but this telemetry alone does not prove LSASS access or extraction.
+        # Keep the evidence confidence HIGH while limiting severity to MEDIUM.
+        sev = "MEDIUM"
+        expl = ("Process-creation telemetry confirms credential-dumping tooling was launched "
+                "with LSASS as a target. Successful memory access or credential extraction "
+                "is not established; analyst review is required.")
         status = "SUSPECTED"
     else:
         name = "Potential credential-dumping activity / tool reference"
@@ -259,7 +308,13 @@ def rule_credential_dump(evidences: list[EvidenceItem]) -> Optional[DetectionMat
         confidence=confidence,
         explanation=expl,
         status=status,
-        metadata={"execution_confirmed": bool(execution_ids), "reference_only": bool(reference_ids)},
+        metadata={
+            "execution_confirmed": bool(execution_ids),
+            "process_execution_observed": bool(execution_ids),
+            "lsass_memory_access_confirmed": False,
+            "credential_extraction_confirmed": False,
+            "reference_only": bool(reference_ids),
+        },
     )
 
 

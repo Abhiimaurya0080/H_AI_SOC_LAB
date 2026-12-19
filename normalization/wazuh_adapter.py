@@ -91,8 +91,9 @@ _WORKSTATION_KEYS = ("WorkstationName", "Workstation", "SourceWorkstation")
 
 _URL_KEYS = ("url", "url_full", "url_full_no_query", "SourceUrl", "DestinationUrl",
              "RequestUrl", "uri", "Uri")
-_DOMAIN_KEYS = ("domain", "Domain", "question", "name", "DestinationHostname",
-                "host", "HostName", "dns_domain")
+# Only explicit network destination/DNS-query names are eligible. Generic
+# domain fields often carry a Windows/Active Directory identity domain.
+_DOMAIN_KEYS = ("question", "DestinationHostname")
 _HASH_KEYS = ("hash", "Hash", "file_hash", "Hashes", "sha256", "md5", "SHA256", "MD5")
 
 IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
@@ -677,6 +678,31 @@ def wazuh_ioc_fields(doc: dict[str, Any]) -> dict[str, list[str]]:
     event_data = winlog_block(doc).get("event_data") or {}
     data = _as_dict(doc.get("data"))
 
+    # A public-looking suffix can still be an organization's AD domain. Keep
+    # those identity values out of the network-domain IOC projection, including
+    # subdomains that appear as DNS questions or destination hostnames.
+    identity_domain_keys = {
+        "domain", "targetdomainname", "subjectdomainname", "accountdomain",
+        "userdomain", "logondomain", "machinedomain", "ad_domain", "dns_domain",
+    }
+    identity_domains: set[str] = set()
+
+    def collect_identity_domains(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                if str(key).lower() in identity_domain_keys:
+                    text = _as_text(nested).lower().rstrip(".")
+                    if text:
+                        identity_domains.add(text)
+                if isinstance(nested, (dict, list)):
+                    collect_identity_domains(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                collect_identity_domains(nested)
+
+    collect_identity_domains(data)
+    collect_identity_domains(event_data)
+
     ips: list[str] = []
     for value in (network["source_ip"], network["destination_ip"]):
         if value and _is_public_ip(value) and value not in ips:
@@ -685,7 +711,13 @@ def wazuh_ioc_fields(doc: dict[str, Any]) -> dict[str, list[str]]:
     domains: list[str] = []
     for key in _DOMAIN_KEYS:
         value = _as_text(data.get(key) if key in data else event_data.get(key))
-        if _is_domain(value) and value not in domains:
+        normalized_domain = value.lower().rstrip(".")
+        matches_identity_domain = any(
+            normalized_domain == identity
+            or normalized_domain.endswith("." + identity)
+            for identity in identity_domains
+        )
+        if _is_domain(value) and not matches_identity_domain and value not in domains:
             domains.append(value)
 
     urls: list[str] = []

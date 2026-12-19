@@ -58,7 +58,9 @@ def _render_severity(lines, sev):
     _h2(lines, "3. Severity")
     lines.append(f"**{_svc(sev.get('severity'))}**")
     lines.append(f"- Score: `{sev.get('score', '?')}`  (deterministic, not AI-selected)")
-    lines.append(f"- Confidence applied: `{sev.get('confidence_applied', 'MEDIUM')}`")
+    confidence = sev.get("confidence_applied")
+    confidence_value = confidence if confidence in {"LOW", "MEDIUM", "HIGH"} else "Not available"
+    lines.append(f"- Confidence applied: `{confidence_value}` (deterministic assessment)")
     factors = sev.get("factors") or []
     counted = [f for f in factors if f.get("counted")]
     if counted:
@@ -191,11 +193,13 @@ def _render_iocs(lines, iocs):
         lines.append("No IOCs extracted from telemetry.")
         lines.append("")
         return
-    lines.append("| ID | Type | Value | TI Malicious | Internal Evidence | Status |")
-    lines.append("|----|------|-------|--------------|-------------------|--------|")
+    lines.append("| ID | Classification | Type | Value | TI Malicious | Internal Evidence | Status |")
+    lines.append("|----|----------------|------|-------|--------------|-------------------|--------|")
     for i in iocs:
         ev = ", ".join(f"`{e}`" for e in i.get("internal_evidence", []))
-        lines.append(f"| `{i.get('ioc_id')}` | {i.get('ioc_type')} | `{i.get('value')}` "
+        classification = i.get("classification", "threat_indicator")
+        label = "Observed entity" if classification != "threat_indicator" else "Threat indicator"
+        lines.append(f"| `{i.get('ioc_id')}` | {label} | {i.get('ioc_type')} | `{i.get('value')}` "
                      f"| {_ti_verdict(i)} | {ev} | {i.get('status')} |")
     lines.append("")
     if any(i.get("status") == "internal_observed_no_ti" for i in iocs):
@@ -206,7 +210,9 @@ def _render_iocs(lines, iocs):
                      "malicious.")
         lines.append("")
     for i in iocs:
-        lines.append(f"- **{i.get('value')}** ({i.get('ioc_type')}): {i.get('note')}")
+        classification = i.get("classification", "threat_indicator")
+        label = "Observed entity" if classification != "threat_indicator" else "Threat indicator"
+        lines.append(f"- **{i.get('value')}** ({label}; {i.get('ioc_type')}): {i.get('note')}")
         lines.append(f"  - Recommendation: {i.get('recommendation')}")
     lines.append("")
 
@@ -249,7 +255,7 @@ def _render_mitre(lines, mitre):
 def _render_confidence(lines, confidence):
     _h2(lines, "12. Confidence Assessment")
     if not confidence:
-        lines.append("No confidence assessment produced.")
+        lines.append("Confidence assessment: Not available. The deterministic pipeline did not produce a confidence value.")
         lines.append("")
         return
     for c in confidence:

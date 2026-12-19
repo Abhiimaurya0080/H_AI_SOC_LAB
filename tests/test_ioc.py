@@ -124,6 +124,6 @@ def test_malformed_ti_response_does_not_abort_enrichment(monkeypatch, tmp_path):
     monkeypatch.setattr("enrichment.ioc_enricher.requests.get", lambda *a, **kw: FakeResponse())
     cache = Cache(str(tmp_path / "cache"))
     providers = {"abuseipdb": AbuseIPDB("test-key", cache)}
-    events = run_enrichment([{"src": "8.8.8.8"}], providers,
+    events = run_enrichment([{"destination_ip": "8.8.8.8"}], providers,
                             SimpleNamespace(delay=0.0), cache)
     assert "error" in events[0]["enrichment"]["abuseipdb"]["8.8.8.8"]

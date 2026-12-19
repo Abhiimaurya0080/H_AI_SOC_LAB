@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import requests
+from detection.rules import trustworthy_credential_execution
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("attack_map")
@@ -108,7 +109,7 @@ class AttackMappingReport:
 # ---------------------------------------------------------------------------
 # Verified mapping table: detection rule -> techniques
 # ---------------------------------------------------------------------------
-def map_detection_to_techniques(detection) -> list[dict[str, Any]]:
+def map_detection_to_techniques(detection, credential_execution_confirmed: bool | None = None) -> list[dict[str, Any]]:
     """Deterministic, evidence-gated mapping for a single detection."""
     rule = detection.rule_id
     meta = detection.metadata or {}
@@ -149,14 +150,15 @@ def map_detection_to_techniques(detection) -> list[dict[str, Any]]:
             "plain text", "confidence": detection.confidence,
         })
     elif rule == "CREDENTIAL_DUMP":
-        if meta.get("execution_confirmed"):
+        execution_confirmed = bool(credential_execution_confirmed)
+        if execution_confirmed:
             out.append({
-                "technique_id": "T1003", "reason": "credential-dumping tooling with execution evidence",
-                "confidence": "HIGH",
+                "technique_id": "T1003", "reason": "credential-dumping process creation with an LSASS target was observed; successful access or extraction is not established",
+                "confidence": "MEDIUM",
             })
             out.append({
-                "technique_id": "T1003.001", "reason": "credential-dumping against LSASS indicated by "
-                "execution evidence", "confidence": "HIGH",
+                "technique_id": "T1003.001", "reason": "process creation invoked a credential-dumping tool with LSASS as a target; successful memory access or extraction is not established",
+                "confidence": "MEDIUM",
             })
         else:
             out.append({
@@ -402,7 +404,14 @@ def build_verified_mappings(store, detections, correlations) -> AttackMappingRep
         return t
 
     for det in detections:
-        for item in map_detection_to_techniques(det):
+        credential_exec = None
+        if det.rule_id == "CREDENTIAL_DUMP":
+            linked = {e.evidence_id: e for e in store.items()}
+            credential_exec = any(
+                trustworthy_credential_execution(linked[eid])
+                for eid in det.evidence_ids if eid in linked
+            )
+        for item in map_detection_to_techniques(det, credential_exec):
             add(item["technique_id"], item["technique_name"], item["tactic"],
                 det.evidence_ids, item["reason"], item["confidence"], f"detection {det.detection_id}")
 
@@ -414,12 +423,12 @@ def build_verified_mappings(store, detections, correlations) -> AttackMappingRep
     # ------------------------------------------------------------------
     # Explicitly NOT confident mappings (insufficient evidence)
     # ------------------------------------------------------------------
-    _register_unconfident(report, store)
+    _register_unconfident(report, store, detections)
 
     return report
 
 
-def _register_unconfident(report: AttackMappingReport, store) -> None:
+def _register_unconfident(report: AttackMappingReport, store, detections=()) -> None:
     """Add techniques that were considered but lack evidence (never guess).
 
     T1204 (User Execution) and T1055 (Process Injection) are never mapped
@@ -430,9 +439,20 @@ def _register_unconfident(report: AttackMappingReport, store) -> None:
 
     if re.search(r"process\s*inject|dll\s*inject|virtualalloc|createremotethread", all_text):
         candidates.append(("T1055", "process-injection terminology observed but no injection evidence"))
-    if any(e.event_type == "credential_dump_reference" for e in store.items()):
-        candidates.append(("T1003.001", "credential-dumping tool reference present; LSASS memory "
-                           "dump execution not confirmed"))
+    credential_refs = [e for e in store.items() if e.event_type == "credential_dump_reference"]
+    by_id = {e.evidence_id: e for e in store.items()}
+    credential_execution_confirmed = any(
+        d.rule_id == "CREDENTIAL_DUMP" and any(
+            trustworthy_credential_execution(by_id[eid])
+            for eid in d.evidence_ids if eid in by_id
+        )
+        for d in detections
+    )
+    credential_leads = [d for d in detections if d.rule_id == "CREDENTIAL_DUMP"
+                        and not any(trustworthy_credential_execution(by_id[eid])
+                                    for eid in d.evidence_ids if eid in by_id)]
+    if (credential_refs or credential_leads) and not credential_execution_confirmed:
+        candidates.append(("T1003.001", "credential-dumping tool reference observed; this is a lead only, and LSASS memory access or credential dumping execution is not confirmed"))
     if any(e.event_type == "encoded_powershell" for e in store.items()):
         candidates.append(("T1140", "encoded PowerShell may require deobfuscation to analyze"))
 
@@ -442,7 +462,9 @@ def _register_unconfident(report: AttackMappingReport, store) -> None:
             technique_id=tid,
             technique_name=info.get("name", tid),
             tactic=info.get("tactic", "Unknown"),
-            evidence_ids=[],
+            evidence_ids=(sorted({e.evidence_id for e in credential_refs}
+                                 | {eid for d in credential_leads for eid in d.evidence_ids})
+                          if tid == "T1003.001" else []),
             mapping_reason=reason,
             confidence="LOW",
             status="not_confidently_mapped",

@@ -146,15 +146,85 @@ def test_spearphishing_requires_user_interaction_and_execution():
     assert set(d.evidence_ids) <= {e.evidence_id for e in full.items()}
 
 
-def test_lsass_memory_access_confirms_credential_dump():
+def test_raw_execution_flag_without_trusted_process_event_is_not_confirmation():
     store = make_store([
         blank_item(event_type="lsass_memory_access", process="powerdump.exe",
                    metadata={"execution_confirmed": True}),
     ])
     d = next(d for d in _run(store) if d.rule_id == "CREDENTIAL_DUMP")
+    assert d.metadata.get("execution_confirmed") is False
+    assert d.confidence == "MEDIUM"
+    assert d.status == "DETECTED"
+
+
+def test_trusted_windows_process_creation_confirms_credential_tool_execution():
+    store = make_store([
+        blank_item(event_type="process_execution", event_id=4688, log_source="wazuh",
+                   process=r"C:\Tools\procdump.exe",
+                   command_line=r"procdump.exe -ma C:\Windows\System32\lsass.exe",
+                   metadata={"execution_confirmed": False, "windows_channel": "Security"}),
+    ])
+    d = next(d for d in _run(store) if d.rule_id == "CREDENTIAL_DUMP")
     assert d.metadata.get("execution_confirmed") is True
+    assert d.metadata["process_execution_observed"] is True
+    assert d.metadata["lsass_memory_access_confirmed"] is False
+    assert d.metadata["credential_extraction_confirmed"] is False
     assert d.confidence == "HIGH"
-    assert d.status == "SUSPECTED"
+    assert d.severity_candidate == "MEDIUM"
+    assert "successful memory access" in d.explanation.lower()
+
+
+def test_wazuh_event_id_one_requires_sysmon_channel():
+    store = make_store([
+        blank_item(event_type="process_execution", event_id=1, log_source="wazuh",
+                   process=r"C:\Tools\procdump.exe",
+                   command_line=r"procdump.exe -ma C:\Windows\System32\lsass.exe",
+                   metadata={"execution_confirmed": False,
+                             "windows_channel": "Microsoft-Windows-Sysmon/Operational"}),
+    ])
+    d = next(d for d in _run(store) if d.rule_id == "CREDENTIAL_DUMP")
+    assert d.metadata["execution_confirmed"] is True
+
+
+def test_lsass_process_creation_alone_is_not_credential_dump_execution():
+    store = make_store([
+        blank_item(event_type="process_execution", event_id=4688, log_source="wazuh",
+                   process=r"C:\Windows\System32\lsass.exe",
+                   command_line=r"lsass.exe", metadata={"execution_confirmed": True}),
+    ])
+    d = next(d for d in _run(store) if d.rule_id == "CREDENTIAL_DUMP")
+    assert d.metadata.get("execution_confirmed") is False
+    assert d.confidence == "MEDIUM"
+
+
+def test_process_command_that_only_mentions_credential_tool_is_not_execution():
+    store = make_store([
+        blank_item(event_type="process_execution", event_id=4688, log_source="wazuh",
+                   process=r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                   command_line=(r'powershell.exe -Command "procdump.exe -ma '
+                                 r'C:\Windows\System32\lsass.exe"'),
+                   metadata={"execution_confirmed": True}),
+    ])
+    d = next(d for d in _run(store) if d.rule_id == "CREDENTIAL_DUMP")
+    assert d.metadata.get("execution_confirmed") is False
+    assert d.confidence == "MEDIUM"
+
+
+def test_credential_execution_requires_supported_source_event_and_target():
+    cases = [
+        {"event_id": 1, "log_source": "wazuh", "event_type": "process_execution",
+         "process": r"C:\Tools\procdump.exe", "command_line": "procdump -ma lsass.exe"},
+        {"event_id": 4688, "log_source": "custom", "event_type": "process_execution",
+         "process": r"C:\Tools\procdump.exe", "command_line": "procdump -ma lsass.exe"},
+        {"event_id": 4688, "log_source": "wazuh", "event_type": "wazuh_alert",
+         "process": r"C:\Tools\procdump.exe", "command_line": "procdump -ma lsass.exe"},
+        {"event_id": 4688, "log_source": "wazuh", "event_type": "process_execution",
+         "process": r"C:\Tools\procdump.exe", "command_line": "procdump -ma winlogon.exe"},
+    ]
+    for fields in cases:
+        store = make_store([blank_item(metadata={"execution_confirmed": True}, **fields)])
+        detection = next(d for d in _run(store) if d.rule_id == "CREDENTIAL_DUMP")
+        assert detection.metadata["execution_confirmed"] is False
 
 
 def test_repeated_granular_failures_from_one_source_cross_the_threshold():

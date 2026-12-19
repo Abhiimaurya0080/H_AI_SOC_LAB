@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -16,21 +17,32 @@ logger = logging.getLogger("ioc_enricher")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 DOMAIN_RE = re.compile(r"\b(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}\b")
 HASH_RE = re.compile(r"\b[a-fA-F0-9]{32}(?:\b|$)|[a-fA-F0-9]{40}(?:\b|$)|[a-fA-F0-9]{64}(?:\b|$)")
+DOMAIN_LABEL_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+    re.IGNORECASE
+
+)
 EMAIL_RE = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
 URL_RE = re.compile(r'\b(?:https?|ftp)://[^\s"\'<>]+')
 FILE_RE = re.compile(r"\b[\w.-]+\.(?:exe|dll|ps1|bat|cmd|vbs|js|scr|cpl|lnk)\b", re.IGNORECASE)
 
-IOC_TYPES = ("IP", "Domain", "URL", "Hash", "Email", "File", "User", "Host")
+IOC_TYPES = (
+    "IP", "Domain", "URL", "Hash",
+    "Email", "File", "Process", "Path",
+    "User", "Host"
+)
 
 _TYPE_ACTION = {
-    "IP": "block at firewall / edge (destination IP)",
-    "Domain": "block at DNS / proxy / WAF",
-    "URL": "block at proxy / WAF / email gateway",
-    "Hash": "add to EDR / AV file detection and hunt for the file hash",
-    "File": "quarantine file and add EDR detection for the file name/path",
-    "Email": "block sender and add to email-security blocklist",
-    "User": "contain/disable account and reset credentials if compromise is supported",
-    "Host": "isolate host and preserve evidence",
+  "IP": "Review the IP, validate its reputation and event context, and consider firewall blocking only after analyst verification and approval.",
+    "Domain": "Validate the domain and its role in the event; analyst review is required before any DNS or proxy control.",
+    "URL": "Review the URL, verify its context and reputation, and assess whether any proxy or email-security action is justified.",
+    "Hash": "Validate the hash with trusted threat intelligence and investigate matching endpoint files; analyst approval is required before any EDR action.",
+    "File": "Verify the file and path, check its signature, and investigate endpoint execution; do not quarantine on name alone.",
+    "Process": "Review process telemetry and parent/child activity on the endpoint.",
+    "Path": "Verify the executable path and signature, then investigate endpoint execution.",
+    "Email": "Review sender identity, message context, and supporting evidence before considering email-security controls.",
+   "User": "Review authentication events, account ownership, and supporting evidence; consider an account disable only after analyst verification and approval.",
+"Host": "Identify the asset owner and review endpoint telemetry; isolation requires analyst evidence and approval.",
 }
 
 
@@ -45,37 +57,142 @@ def extract_iocs(text: str) -> dict[str, list[str]]:
 
 
 def classify_ioc(value: str, hint: str = "") -> str:
-    """Classify an IOC value into one of the canonical IOC types.
+    """Classify an IOC using value patterns and field context."""
 
-    Order matters: URL > Email > IP > Hash > Domain > File.  Field context
-    (``hint``) disambiguates bare strings (e.g. a username vs a hostname).
-    """
     value = str(value).strip()
+    hint = str(hint).strip().lower()
+
     if not value:
         return "Unknown"
-    if URL_RE.match(value):
-        return "URL"
-    if EMAIL_RE.fullmatch(value):
-        return "Email"
-    if IPV4_RE.fullmatch(value):
-        return "IP"
-    if HASH_RE.fullmatch(value):
-        return "Hash"
-    if FILE_RE.match(value):
-        return "File"
-    if DOMAIN_RE.search(value):
-        return "Domain"
+
     if hint in {"username", "user", "account"}:
         return "User"
+
     if hint in {"hostname", "host", "machine", "computer"}:
         return "Host"
-    if hint in {"process", "file", "image"}:
-        return "File"
-    return "Unknown"
 
+    if hint == "process":
+     return "File"
+
+    if hint in {"path", "executable_path"}:
+        return "Path"
+
+    if URL_RE.fullmatch(value):
+        return "URL"
+
+    if EMAIL_RE.fullmatch(value):
+        return "Email"
+
+    if IPV4_RE.fullmatch(value):
+        try:
+            ipaddress.IPv4Address(value)
+            return "IP"
+        except ValueError:
+            return "Unknown"
+
+    if HASH_RE.fullmatch(value):
+        return "Hash"
+
+    if FILE_RE.fullmatch(value):
+        return "File"
+
+    if DOMAIN_RE.fullmatch(value):
+        return "Domain"
+
+    if hint in {"file", "image"}:
+        return "File"
+
+    return "Unknown"
 
 def type_recommendation(ioc_type: str) -> str:
     return _TYPE_ACTION.get(ioc_type, "no standard containment action; review context")
+
+
+def _public_network_value(value: str, kind: str) -> bool:
+    """Only public network indicators may leave the environment for TI."""
+    value = str(value).strip().rstrip(".").lower()
+    if kind == "ip":
+        try:
+            return ipaddress.ip_address(value).is_global
+        except ValueError:
+            return False
+    if kind == "domain":
+        labels = value.split(".")
+        reserved_suffixes = (".local", ".internal", ".lan", ".localhost", ".home",
+                             ".corp", ".test", ".example", ".invalid")
+        return (
+            len(labels) >= 2
+            and len(value) <= 253
+            and all(DOMAIN_LABEL_RE.fullmatch(label) and len(label) <= 63 for label in labels)
+            and bool(re.fullmatch(r"[a-z]{2,63}", labels[-1]))
+            and not value.endswith(reserved_suffixes)
+        )
+    if kind == "hash":
+        return len(value) in {32, 40, 64} and bool(re.fullmatch(r"[a-f0-9]+", value))
+    return False
+
+
+def _ti_candidates(event: dict[str, Any]) -> dict[str, list[str]]:
+    """Extract only structured network destinations and hashes, never identities/raw text."""
+    found: dict[str, list[str]] = {"ipv4": [], "domain": [], "hash": []}
+    # These aliases are part of the repository's generic normalized schema.
+    # Wazuh's curated IOC projection provides public values as an ``ipv4`` list.
+    # Source IPs are retained only when explicitly structured and globally routable.
+    ip_keys = {"source_ip", "src_ip", "src", "destination_ip", "dest_ip", "dst_ip",
+               "dst", "dest", "destination.address", "destination.ip"}
+    # ``domain`` by itself is common in Windows identity/event fields (for
+    # example TargetDomainName / the AD account domain), so it is never a TI
+    # candidate. Only fields that name a network destination or DNS question
+    # may contribute domain indicators.
+    domain_keys = {"destination_domain", "dest_domain", "dns_query", "query_name",
+                   "question", "destinationhostname"}
+    identity_domain_keys = {"domain", "targetdomainname", "accountdomain",
+                            "userdomain", "logondomain", "machine_domain",
+                            "ad_domain", "dns_domain"}
+    hash_keys = {"file_hash", "hash", "sha256", "sha1", "md5"}
+    identity_domains: set[str] = set()
+
+    def visit(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                name = str(key).lower()
+                if (isinstance(value, list) and name == "domain"
+                        and obj.get("_wazuh_ioc_view") is True):
+                    found["domain"].extend(
+                        str(item).strip().lower() for item in value
+                        if isinstance(item, (str, int, float))
+                        and _public_network_value(str(item).strip(), "domain")
+                    )
+                elif isinstance(value, list) and name in {"ipv4", "hash"}:
+                    kind = {"ipv4": "ip", "domain": "domain", "hash": "hash"}[name]
+                    target = {"ipv4": "ipv4", "domain": "domain", "hash": "hash"}[name]
+                    found[target].extend(
+                        str(item).strip().lower() if kind != "ip" else str(item).strip()
+                        for item in value
+                        if isinstance(item, (str, int, float))
+                        and _public_network_value(str(item).strip(), kind)
+                    )
+                elif isinstance(value, (str, int, float)):
+                    text = str(value).strip()
+                    if name in identity_domain_keys and _public_network_value(text, "domain"):
+                        identity_domains.add(text.lower().rstrip("."))
+                    if name in ip_keys and _public_network_value(text, "ip"):
+                        found["ipv4"].append(text)
+                    elif name in domain_keys and _public_network_value(text, "domain"):
+                        found["domain"].append(text.lower())
+                    elif name in hash_keys and _public_network_value(text, "hash"):
+                        found["hash"].append(text.lower())
+                else:
+                    visit(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                visit(value)
+
+    visit(event)
+    found["domain"] = [domain for domain in found["domain"]
+                        if not any(domain == internal or domain.endswith("." + internal)
+                                   for internal in identity_domains)]
+    return {key: list(dict.fromkeys(values)) for key, values in found.items()}
 
 
 def _is_private_ip(value: str) -> bool:
@@ -245,8 +362,7 @@ def run_enrichment(events: Iterable[dict[str, Any]], providers: dict[str, Any],
 
     out: list[dict[str, Any]] = []
     for event in events:
-        text = json.dumps(event, default=str)
-        found = extract_iocs(text)
+        found = _ti_candidates(event)
         result: dict[str, Any] = {}
         if "abuseipdb" in providers and found["ipv4"]:
             result["abuseipdb"] = {
@@ -323,6 +439,7 @@ class IOCAnalysis:
     status: str = "unknown"
     note: str = ""
     recommendation: str = ""
+    classification: str = "threat_indicator"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -337,6 +454,7 @@ class IOCAnalysis:
             "status": self.status,
             "note": self.note,
             "recommendation": self.recommendation,
+            "classification": self.classification,
         }
 
 
@@ -446,6 +564,20 @@ class IOCAnalyzer:
             elif status == "ti_flagged_no_internal":
                 recommendation = "Monitor for internal contact; do not isolate on reputation alone"
 
+            observed_entity_types = {"User": "account_observation", "Host": "asset_observation",
+                                     "File": "file_observation"}
+            classification = observed_entity_types.get(ioc_type, "threat_indicator")
+            if ioc_type == "File" and not (":\\" in value or value.startswith("/")):
+                classification = "process_observation"
+            if ioc_type == "File":
+                recommendation = type_recommendation("Path" if ":\\" in value or value.startswith("/") else "Process")
+            if ioc_type in {"User", "Host"}:
+                recommendation = (
+                    "Review authentication events, ownership, and recent account changes; an analyst decides whether credentials need resetting"
+                    if ioc_type == "User" else
+                    "Confirm asset ownership and review endpoint telemetry; an analyst decides whether containment is warranted"
+                )
+
             out.append(IOCAnalysis(
                 ioc_id=f"IOC-{i:03d}",
                 ioc_type=ioc_type,
@@ -458,6 +590,7 @@ class IOCAnalyzer:
                 status=status,
                 note=note,
                 recommendation=recommendation,
+                classification=classification,
             ))
         return out
 
@@ -487,21 +620,21 @@ def build_ioc_report(evidence_items: list[Any],
             (e.username, "username"),
             (e.hostname, "hostname"),
             (e.process, "process"),
-            (e.command_line, "process"),
         ]:
             value = str(value).strip() if value else ""
             if not value or value in {"", "Not available in telemetry"}:
                 continue
             ioc_type = classify_ioc(value, hint)
             if ioc_type == "Unknown":
-                ioc_type = "Hash" if re.fullmatch(r"[a-fA-F0-9]{32,64}", value) else "Domain"
+                if re.fullmatch(r"[a-fA-F0-9]{32,64}", value):
+                    ioc_type = "Hash"
+                else:
+                    continue
             candidates[(ioc_type, value)] = merged_ti.get(value, {})
 
-        # sub-IOCs buried in command lines / free text
-        for regex, hint in [
-            (IPV4_RE, "ip"), (DOMAIN_RE, "domain"), (HASH_RE, "hash"),
-            (EMAIL_RE, "email"), (URL_RE, "url"),
-        ]:
+        # Network URLs and hashes may appear as values in a process command line.
+        # Do not classify the entire command as a file or infer a domain from tokens.
+        for regex, hint in [(HASH_RE, "hash"), (URL_RE, "url")]:
             for msub in regex.findall(e.command_line or ""):
                 candidates[(classify_ioc(msub, hint), msub)] = merged_ti.get(msub, {})
 

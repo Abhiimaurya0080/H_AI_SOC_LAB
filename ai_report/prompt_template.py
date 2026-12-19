@@ -29,6 +29,10 @@ HARD RULES - NEVER:
     command-and-control, unless the input says so in those words.
 13. If the input marks the data as SIMULATED, state clearly that the dataset is
     simulated and that no real incident is described.
+14. Repeat the deterministic confidence value exactly as supplied. Never infer,
+    upgrade, downgrade, or contradict it. If absent, say confidence is not available.
+15. Treat usernames, hostnames, process names, and executable paths as observed
+    entities, not threat indicators unless a separate network/hash indicator supports that.
 
 Provide a concise narrative explanation (a few paragraphs) that an analyst can trust.
 Do not repeat every evidence line; summarize the story and cite evidence IDs for the key points."""
